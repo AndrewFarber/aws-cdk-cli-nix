@@ -1,0 +1,99 @@
+name: update
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Shared with update-lock.yml so the two never push to main at once.
+concurrency: update
+
+jobs:
+  check:
+    # The commit job pushes to main, so the candidate must be built from main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      sources: ${{ steps.check.outputs.sources }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The update script runs in the dev shell (curl, jq, cosign).
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Read the npm registry and verify provenance
+        id: check
+        run: |
+          nix develop -c .github/update-sources.sh
+          if git diff --quiet sources.json; then
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          else
+            {
+              echo "changed=true"
+              echo "sources=$(jq -c . sources.json)"
+              echo "version=$(jq -r .version sources.json)"
+            } >>"$GITHUB_OUTPUT"
+          fi
+
+  # AWS releases the CLI on the active Node LTS (`lts/*`). This fails (and
+  # GitHub notifies) once that moves past the Node major in package.nix; the
+  # bump is a manual change. Independent of the version update above.
+  node-lts:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - run: nix develop -c .github/check-node-lts.sh
+
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      sources: ${{ needs.check.outputs.sources }}
+
+  commit:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Check out the current tip of main, not the SHA that triggered the run:
+      # main may have moved while the build ran (e.g. update-lock pushed).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Commit new version
+        env:
+          SOURCES: ${{ needs.check.outputs.sources }}
+          VERSION: ${{ needs.check.outputs.version }}
+          BASE: ${{ github.sha }}
+        run: |
+          # The candidate was built on top of $BASE. If anything changed on
+          # main since then (e.g. a manual push), the combination was never
+          # built, so don't push it; the next run starts from the new main.
+          if ! git diff --quiet "$BASE" HEAD; then
+            echo "main changed since $BASE; skipping"
+            exit 0
+          fi
+          jq . <<<"$SOURCES" >sources.json
+          if git diff --quiet sources.json; then
+            echo "sources.json already up to date on main"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "aws-cdk-cli: $VERSION"
+          git push

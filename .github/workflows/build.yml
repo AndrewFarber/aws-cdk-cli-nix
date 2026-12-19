@@ -1,0 +1,73 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Called by update.yml and update-lock.yml so candidates are built before
+  # they are committed (pushes made with GITHUB_TOKEN don't trigger workflows).
+  workflow_call:
+    inputs:
+      sources:
+        description: Replacement sources.json contents
+        type: string
+        default: ""
+      lock:
+        description: Replacement flake.lock contents
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - run: nix develop -c just lint
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - system: aarch64-darwin
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Apply candidate sources.json
+        if: inputs.sources != ''
+        env:
+          SOURCES: ${{ inputs.sources }}
+        run: jq . <<<"$SOURCES" >sources.json
+
+      - name: Apply candidate flake.lock
+        if: inputs.lock != ''
+        env:
+          LOCK: ${{ inputs.lock }}
+        run: jq . <<<"$LOCK" >flake.lock
+
+      - run: nix flake check --no-build
+      - run: nix build -L .#packages.${{ matrix.system }}.default
+
+      # Real Python and TypeScript apps against the package just built
+      # (./result): needs PyPI and npm, so it can't run in the Nix sandbox.
+      # update.yml and update-lock.yml call this workflow, so a release that
+      # breaks real apps is never committed.
+      - name: Smoke test (cdk init + synth of real apps)
+        run: nix develop -c .github/smoke-test.sh "$(readlink -f result)"

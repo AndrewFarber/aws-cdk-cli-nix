@@ -1,0 +1,85 @@
+name: update-lock
+
+# Weekly nixpkgs bump (flake.lock), so the Node.js the CLI runs on (and the
+# libraries Node links against) picks up security fixes. Same
+# build-then-commit flow as update.yml.
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: update
+
+jobs:
+  check:
+    # The commit job pushes to main, so the candidate must be built from main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      lock: ${{ steps.check.outputs.lock }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Update nixpkgs in flake.lock
+        id: check
+        run: |
+          nix flake update nixpkgs
+          if git diff --quiet flake.lock; then
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          else
+            {
+              echo "changed=true"
+              echo "lock=$(jq -c . flake.lock)"
+            } >>"$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      lock: ${{ needs.check.outputs.lock }}
+
+  commit:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Check out the current tip of main, not the SHA that triggered the run:
+      # main may have moved while the build ran (e.g. update pushed).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Commit new flake.lock
+        env:
+          LOCK: ${{ needs.check.outputs.lock }}
+          BASE: ${{ github.sha }}
+        run: |
+          # The candidate was built on top of $BASE. If anything changed on
+          # main since then (e.g. a manual push), the combination was never
+          # built, so don't push it; the next run starts from the new main.
+          if ! git diff --quiet "$BASE" HEAD; then
+            echo "main changed since $BASE; skipping"
+            exit 0
+          fi
+          jq . <<<"$LOCK" >flake.lock
+          if git diff --quiet flake.lock; then
+            echo "flake.lock already up to date on main"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "flake.lock: update nixpkgs"
+          git push
